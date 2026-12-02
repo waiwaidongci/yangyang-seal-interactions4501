@@ -41,6 +41,34 @@ curl --fail http://127.0.0.1:18233/api/auth/login \
 
 后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一，重复上传相同内容返回同一批次 ID。
 
+## 盲场封存评审（岭系数候选）
+
+反复在同一批留样上调整 `ridge_alpha` 容易把留样“试熟”。新增的盲场子系统把候选系数、训练片/盲样分组和预测先封存，再揭盲评选，规则与上述交接门槛一致。迁移 `003_blind_sessions.sql` 随启动自动安装，网关与端口不变。
+
+一场（`blind-session`）的固定流程：
+
+1. **预定候选与分组**：分析员 `POST /api/blind-sessions` 提交 `dataset_id`、有序 `candidate_alphas`（1–12 个，取值 0.01–20，互不重复）、`training_ids` 与 `blind_ids`。两组必须都是批次内存在的 ID 且**不重合**；所有候选共用同一份训练片和同一份盲样。`gain_line` 缺省为 `0.05`，即团队原有的 `interaction_gain` 增益线（`decision.RULE`），建场时固定，揭盲后不得移动。可带 `Idempotency-Key` 去重；`code` 可省略，自动生成 `BS-XXXXXXXXXX`。
+2. **预测封存**：分析员 `POST /api/blind-sessions/{id}/seal`。服务对每个候选在同一训练片上拟合多项式交叉项模型、对同一盲样出预测，逐候选写入 `blind_candidate_seals`，并对规范化预测计算 SHA-256 封存哈希；全部候选封齐后场次转为 `sealed`。重复调用只复用已封候选与原哈希，**中断续跑不重复封存**。
+3. **揭盲与评选**：值班员 `POST /api/blind-sessions/{id}/unblind`（reviewer）。未封齐返回 `409 not_sealed`；封齐后才公开盲样实测，逐候选计算盲样 MAE、线性基线 MAE 与 `interaction_gain`。仅 `interaction_gain >= gain_line`（过原增益线）的候选入围，从中选盲样 MAE 最低者；并列时依次按 `ridge_alpha`、预定顺序裁决。无候选过线时结论为 `no_candidate_passes_gain_line`，不强行选定。重复揭盲幂等返回同一份依据。
+4. **共用盲样与换样重算**：盲样池 `blind_samples` 以“数据集校验和 + 观测 ID”的哈希为全局键，可被多场共用。一场揭盲后，其他**已封齐**的场照常揭盲评审；**未封齐**且面板触及已揭盲样本的场会被标记 `blind_stale`，封存返回 `409 rebase_required`。分析员调用 `POST /api/blind-sessions/{id}/rebase`，系统用同批次内未揭盲、不在训练组的券按固定顺序确定性替换受影响样本，面板版本加一、旧封存置 `superseded` 留痕，替换券同时登记进共享盲样池，然后重新封存计算。已 `sealed/revealed` 的场禁止换样。
+5. **按场回读依据**：任意登录角色 `GET /api/blind-sessions/{id}/decision` 返回分组与数量、数据集 SHA-256、按确认顺序排列的账本（`seq/action/操作者/时间/明细`）、各候选封存哈希与预测、揭盲后的逐候选指标与逐样本误差，以及最终入选理由。`GET /api/blind-sessions?state=...&limit&offset` 列表，`GET /api/blind-samples` 查看共享盲样池的封存/揭盲状态。
+
+并发的封存与揭盲在同一 PostgreSQL 事务级咨询锁上排队，确认账本使用 identity 序列，因此并发操作按**提交确认顺序**裁决，不会出现“未封齐先揭盲”或重复封存。写接口仍受 Redis 配额约束，角色权限与既有工作流一致（analyst 建场/封存/换样，reviewer 揭盲，reader 只读回读）。
+
+命令行交接（在 `backend/` 下，配置好 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`）：
+
+```bash
+python -m scripts.blind_review create --dataset seal-coupon-p02.csv \
+  --code BS-DEMO-01 --alphas 0.1,0.5,1.0 --blind-count 30
+python -m scripts.blind_review seal BS-DEMO-01
+python -m scripts.blind_review unblind BS-DEMO-01
+python -m scripts.blind_review readback BS-DEMO-01 --format table
+python -m scripts.blind_review rebase BS-DEMO-01 --reason "shared sample opened"
+python -m scripts.blind_review list
+```
+
+`backend/tests/` 内含协议纯领域测试（无需服务）以及基于真实 PostgreSQL/Redis 的流程与 HTTP 测试（服务不可用时对应用例自动跳过）：`cd backend && pytest tests/ -q`。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -57,6 +85,11 @@ curl --fail http://127.0.0.1:18233/api/auth/login \
 ## 源码
 
 - `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/blind.py` 实现盲场协议：候选/分组校验、封存哈希、候选拟合与增益线遴选、揭盲后换样。
+- `backend/src/routes/blind.py`、`schemas/blind.py`、`services/blind.py`、`models/blind.py` 分别处理盲场 HTTP、结构、业务裁决与持久化。
+- `backend/migrations/003_blind_sessions.sql` 新增场次、候选封存、确认顺序账本和共享盲样池。
+- `backend/scripts/blind_review.py` 提供建场/封存/揭盲/换样与按场回读评选依据的命令行交接。
+- `backend/tests/` 覆盖盲场协议规则、跨场共用/换样/续跑/并发裁决与 HTTP 流程。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
